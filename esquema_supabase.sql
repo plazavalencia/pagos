@@ -97,5 +97,10 @@ create policy "solo autenticados - envios" on envios
 -- 1. Ve a Authentication > Users en el dashboard de Supabase
 -- 2. Crea un usuario manualmente con tu email y una contraseña
 --    (botón "Add user" > "Create new user")
--- 3. Ese será el único usuario que puede entrar a la app
+-- 3. En Authentication > Sign In / Providers, desactiva
+--    "Allow new users to sign up"
+-- 4. Ejecuta migracion_cortes.sql, migracion_transferencias.sql
+--    y migracion_tarifas.sql
+-- 5. Ejecuta migracion_seguridad.sql (con tu correo) para que
+--    solo tu usuario pueda ver los datos
 -- ============================================================

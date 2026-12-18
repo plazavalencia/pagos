@@ -245,7 +245,7 @@
 <script>
 // ---- Montos por defecto (edita aquí si cambian los valores de cuota) ----
 const DEFAULT_CUOTA_SOCIAL = 1000;
-const DEFAULT_SEGURIDAD = 25000;
+const DEFAULT_SEGURIDAD = 27000; // vigente desde enero 2027 (antes 25000)
 const PLAZA_NOMBRE = 'Valencia'; // nombre del condominio/sector para la columna "Plaza" del Excel
 
 // ---- Configuración de conexión a Supabase ----
@@ -257,10 +257,13 @@ let vecinos = [];
 let vehiculos = [];
 let pagos = [];
 let transferencias = [];
+let tarifas = []; // historial de cuotas por vecino: { vecinoId, desde:'YYYY-MM-01', cuotaSocial, seguridad }
 let config = { diasCorte: [5,10,20] };
 let enviados = {};
 
 const fmtMoney = (n) => '$' + Math.round(n).toLocaleString('es-CL');
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const hoyISO = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`; };
 const corteKey = (d) => d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0');
 const fmtCorte = (d) => 'Corte al ' + d.toLocaleDateString('es-CL', { day:'2-digit', month:'short', year:'numeric' });
 
@@ -298,17 +301,19 @@ function periodStart(corteDate){
   return s;
 }
 
-// --- Mes contable: todo lo recaudado del 21 del mes anterior al 20 de "mesY" pertenece a mesY ---
+// --- Mes contable: termina el último día de corte configurado (por defecto el 20).
+// Todo lo recaudado desde el día siguiente a ese corte en el mes anterior hasta ese corte en "mesY" pertenece a mesY ---
+function diaCierreMes(){ const d = sortedDiasCorte(); return d[d.length-1]; }
 function mesKey(mesY){ return mesY.getFullYear() + '-' + String(mesY.getMonth()+1).padStart(2,'0'); }
-function mesPeriodStart(mesY){ return new Date(mesY.getFullYear(), mesY.getMonth()-1, 21); }
-function mesPeriodEnd(mesY){ return new Date(mesY.getFullYear(), mesY.getMonth(), 20); }
+function mesPeriodStart(mesY){ return new Date(mesY.getFullYear(), mesY.getMonth()-1, diaCierreMes()+1); }
+function mesPeriodEnd(mesY){ return new Date(mesY.getFullYear(), mesY.getMonth(), diaCierreMes()); }
 function fmtMesLabel(mesY){ return mesY.toLocaleDateString('es-CL', { month:'long', year:'numeric' }); }
 function fmtRangoMes(mesY){
   const s = mesPeriodStart(mesY), e = mesPeriodEnd(mesY);
   return `Del ${s.toLocaleDateString('es-CL',{day:'2-digit',month:'short'})} al ${e.toLocaleDateString('es-CL',{day:'2-digit',month:'short'})}`;
 }
 function mesYForDate(d){
-  if(d.getDate()<=20) return new Date(d.getFullYear(), d.getMonth(), 1);
+  if(d.getDate()<=diaCierreMes()) return new Date(d.getFullYear(), d.getMonth(), 1);
   let y=d.getFullYear(), m=d.getMonth()+1;
   if(m>11){ m=0; y+=1; }
   return new Date(y, m, 1);
@@ -362,26 +367,41 @@ document.getElementById('logoutBtn').addEventListener('click', async ()=>{
 
 async function loadAll(){
   try{
-    const [{data:v, error:ev}, {data:veh, error:eveh}, {data:p, error:ep}, {data:c, error:ec}, {data:e, error:ee}, {data:t, error:et}] = await Promise.all([
+    const [{data:v, error:ev}, {data:veh, error:eveh}, {data:p, error:ep}, {data:c, error:ec}, {data:e, error:ee}, {data:t, error:et}, {data:tv, error:etv}] = await Promise.all([
       sb.from('vecinos').select('*').order('nombre'),
       sb.from('vehiculos').select('*'),
       sb.from('pagos').select('*'),
       sb.from('config').select('*').eq('id',1).single(),
       sb.from('envios').select('*'),
-      sb.from('transferencias').select('*')
+      sb.from('transferencias').select('*'),
+      sb.from('tarifas_vecino').select('*')
     ]);
-    if(ev||eveh||ep||ec||et) throw (ev||eveh||ep||ec||et);
+    if(ev||eveh||ep||ec||ee||et||etv) throw (ev||eveh||ep||ec||ee||et||etv);
     vecinos = (v||[]).map(r=>({id:r.id, nombre:r.nombre, sector:r.sector, cuotaSocial:Number(r.cuota_social), seguridad:Number(r.seguridad)}));
     vehiculos = (veh||[]).map(r=>({id:r.id, vecinoId:r.vecino_id, patente:r.patente}));
     pagos = (p||[]).map(r=>({id:r.id, vecinoId:r.vecino_id, fecha:r.fecha, monto:Number(r.monto), concepto:r.concepto, metodo:r.metodo, nota:r.nota}));
+    tarifas = (tv||[]).map(r=>({vecinoId:r.vecino_id, desde:r.desde, cuotaSocial:Number(r.cuota_social), seguridad:Number(r.seguridad)}));
     transferencias = (t||[]).map(r=>({id:r.id, tipo:r.tipo, monto:Number(r.monto), fecha:r.fecha}));
     config = c && c.dias_corte ? { diasCorte: c.dias_corte } : { diasCorte: [5,10,20] };
     enviados = {}; (e||[]).forEach(r=>{ enviados[r.mes] = r.enviado; });
   }catch(err){
     console.error('Error cargando datos', err);
-    document.getElementById('banner-slot').innerHTML = `<div class="banner error">No se pudieron cargar los datos: ${err.message||err}</div>`;
+    document.getElementById('banner-slot').innerHTML = `<div class="banner error">No se pudieron cargar los datos: ${esc(err.message||err)}</div>`;
   }
   render();
+}
+
+// Fecha 'YYYY-MM-DD' como fecha local (new Date('YYYY-MM-DD') la interpreta en UTC)
+function fechaLocal(str){ const [y,m,d] = str.split('-').map(Number); return new Date(y, m-1, d); }
+
+// Cuotas vigentes de un vecino para un mes contable: la tarifa más reciente cuyo "desde"
+// sea anterior o igual a ese mes. Si el vecino no tiene historial, se usan sus valores actuales.
+function cuotasDe(v, mesY){
+  if(!v) return null;
+  const key = mesKey(mesY) + '-01';
+  let mejor = null;
+  tarifas.forEach(t=>{ if(t.vecinoId===v.id && t.desde<=key && (!mejor || t.desde>mejor.desde)) mejor = t; });
+  return mejor ? { cuotaSocial: mejor.cuotaSocial, seguridad: mejor.seguridad } : { cuotaSocial: v.cuotaSocial, seguridad: v.seguridad };
 }
 
 function pagosDelMes(mesY){
@@ -474,7 +494,8 @@ document.getElementById('toggleHistorial').addEventListener('click', ()=>{
 });
 
 async function borrarTransferencia(id){
-  try{ await sb.from('transferencias').delete().eq('id', id); transferencias = transferencias.filter(t=>t.id!==id); render(); }
+  if(!confirm('¿Borrar esta transferencia?')) return;
+  try{ const { error } = await sb.from('transferencias').delete().eq('id', id); if(error) throw error; transferencias = transferencias.filter(t=>t.id!==id); render(); }
   catch(e){ alert('No se pudo borrar la transferencia: ' + e.message); }
 }
 
@@ -496,7 +517,7 @@ function desgloseConceptos(lista){
     if(p.concepto === 'cuota_social') cuota += Number(p.monto);
     else if(p.concepto === 'seguridad') seg += Number(p.monto);
     else if(p.concepto === 'ambos'){
-      const vec = vecinos.find(v=>v.id===p.vecinoId);
+      const vec = cuotasDe(vecinos.find(v=>v.id===p.vecinoId), mesYForDate(fechaLocal(p.fecha)));
       if(vec && (vec.cuotaSocial+vec.seguridad) > 0){
         cuota += Number(p.monto) * (vec.cuotaSocial/(vec.cuotaSocial+vec.seguridad));
         seg += Number(p.monto) * (vec.seguridad/(vec.cuotaSocial+vec.seguridad));
@@ -528,8 +549,9 @@ function renderCheckpoints(){
 
 async function toggleEnviado(key){
   const nuevo = !enviados[key];
+  const { error } = await sb.from('envios').upsert({ mes: key, enviado: nuevo });
+  if(error){ alert('No se pudo guardar el estado del corte: ' + error.message); return; }
   enviados[key] = nuevo;
-  try{ await sb.from('envios').upsert({ mes: key, enviado: nuevo }); }catch(e){ console.error(e); }
   renderCheckpoints();
   renderBanner();
 }
@@ -550,7 +572,8 @@ function renderHero(){
 
 function vecinosAlDia(){
   return vecinos.filter(v => {
-    const esperado = v.cuotaSocial + v.seguridad;
+    const c = cuotasDe(v, currentDate);
+    const esperado = c.cuotaSocial + c.seguridad;
     const {total} = totalesVecino(v.id, currentDate);
     return esperado > 0 ? total >= esperado : total > 0;
   }).length;
@@ -586,8 +609,10 @@ function renderBanner(){
 
 async function marcarEnviadoRapido(){
   const key = corteKey(proximoCorte());
+  const { error } = await sb.from('envios').upsert({ mes: key, enviado: true });
+  if(error){ alert('No se pudo marcar el corte como enviado: ' + error.message); return; }
   enviados[key] = true;
-  try{ await sb.from('envios').upsert({ mes: key, enviado: true }); }catch(e){ console.error(e); }
+  renderCheckpoints();
   renderBanner();
 }
 
@@ -595,14 +620,15 @@ function renderResumen(){
   const el = document.getElementById('resumenList');
   if(vecinos.length===0){ el.innerHTML = '<div class="empty">Agrega vecinos en la pestaña "Vecinos" para verlos aquí.</div>'; return; }
   el.innerHTML = vecinos.map(v=>{
-    const esperado = v.cuotaSocial + v.seguridad;
+    const c = cuotasDe(v, currentDate);
+    const esperado = c.cuotaSocial + c.seguridad;
     const {total} = totalesVecino(v.id, currentDate);
     let statusClass='pendiente', statusText='Pendiente';
     if(esperado>0 && total>=esperado){ statusClass='pagado'; statusText='Pagado'; }
     else if(total>0){ statusClass='parcial'; statusText='Parcial'; }
     else if(esperado===0 && total>0){ statusClass='pagado'; statusText='Pagado'; }
     return `<div class="row">
-      <div><div class="name">${v.nombre}</div><div class="sector">${v.sector||''}</div></div>
+      <div><div class="name">${esc(v.nombre)}</div><div class="sector">${esc(v.sector)}</div></div>
       <div style="text-align:right;">
         <div class="num" style="font-size:13px;">${fmtMoney(total)} / ${fmtMoney(esperado)}</div>
         <span class="status ${statusClass}">${statusText}</span>
@@ -613,9 +639,10 @@ function renderResumen(){
 function renderVecinoSelect(){
   const sel = document.getElementById('pagoVecino');
   const prev = sel.value;
-  sel.innerHTML = vecinos.map(v=>`<option value="${v.id}">${v.nombre}</option>`).join('');
+  sel.innerHTML = vecinos.map(v=>`<option value="${v.id}">${esc(v.nombre)}${v.sector ? ' - ' + esc(v.sector) : ''}</option>`).join('');
   if(prev) sel.value = prev;
-  document.getElementById('pagoFecha').value = new Date().toISOString().slice(0,10);
+  const fechaEl = document.getElementById('pagoFecha');
+  if(!fechaEl.value) fechaEl.value = hoyISO();
   const vCuota = document.getElementById('vCuotaSocial');
   const vSeg = document.getElementById('vSeguridad');
   if(vCuota.value==='') vCuota.value = DEFAULT_CUOTA_SOCIAL;
@@ -639,10 +666,12 @@ function updateConceptHint(){
   const montoWrap = document.getElementById('pagoMontoWrap');
   const montoInput = document.getElementById('pagoMonto');
   if(!v){ hint.textContent=''; return; }
-  const calculado = montoCalculado(v, concepto);
+  const fechaStr = document.getElementById('pagoFecha').value || hoyISO();
+  const c = cuotasDe(v, mesYForDate(fechaLocal(fechaStr)));
+  const calculado = montoCalculado(c, concepto);
   if(concepto==='otro'){
     montoWrap.style.display = 'flex';
-    hint.textContent = `Cuota social: ${fmtMoney(v.cuotaSocial)} · Seguridad: ${fmtMoney(v.seguridad)}`;
+    hint.textContent = `Cuota social: ${fmtMoney(c.cuotaSocial)} · Seguridad: ${fmtMoney(c.seguridad)}`;
   } else {
     montoWrap.style.display = 'none';
     montoInput.value = calculado;
@@ -659,14 +688,15 @@ function renderPagos(){
   el.innerHTML = lista.map(p=>{
     const v = vecinos.find(x=>x.id===p.vecinoId);
     return `<div class="pago-item">
-      <div><div>${v?v.nombre:'—'} <span class="mono">${fmtMoney(p.monto)}</span></div>
-      <div class="meta">${conceptoLabel[p.concepto]||p.concepto} · ${metodoLabel[p.metodo]||''} · ${p.fecha}${p.nota?' · '+p.nota:''}</div></div>
+      <div><div>${v?esc(v.nombre):'—'} <span class="mono">${fmtMoney(p.monto)}</span></div>
+      <div class="meta">${conceptoLabel[p.concepto]||p.concepto} · ${metodoLabel[p.metodo]||''} · ${p.fecha}${p.nota?' · '+esc(p.nota):''}</div></div>
       <button class="ghost" onclick="borrarPago('${p.id}')">borrar</button></div>`;
   }).join('');
 }
 
 async function borrarPago(id){
-  try{ await sb.from('pagos').delete().eq('id', id); pagos = pagos.filter(p=>p.id!==id); render(); }
+  if(!confirm('¿Borrar este pago?')) return;
+  try{ const { error } = await sb.from('pagos').delete().eq('id', id); if(error) throw error; pagos = pagos.filter(p=>p.id!==id); render(); }
   catch(e){ alert('No se pudo borrar el pago: ' + e.message); }
 }
 
@@ -677,11 +707,11 @@ function renderVecinos(){
     const patentes = patentesDe(v.id);
     return `<div class="row" style="flex-direction:column;align-items:stretch;">
       <div style="display:flex;justify-content:space-between;">
-        <div><div class="name">${v.nombre}</div><div class="sector">${v.sector||''} · Cuota social ${fmtMoney(v.cuotaSocial)} · Seguridad ${fmtMoney(v.seguridad)}</div></div>
+        <div><div class="name">${esc(v.nombre)}</div><div class="sector">${esc(v.sector)} · Cuota social ${fmtMoney(cuotasDe(v, currentDate).cuotaSocial)} · Seguridad ${fmtMoney(cuotasDe(v, currentDate).seguridad)}</div></div>
         <button class="ghost" onclick="borrarVecino('${v.id}')">borrar vecino</button>
       </div>
       <div class="plates">
-        ${patentes.map(p=>`<span class="plate-tag">${p.patente}<button onclick="borrarPatente('${p.id}')">×</button></span>`).join('')}
+        ${patentes.map(p=>`<span class="plate-tag">${esc(p.patente)}<button onclick="borrarPatente('${p.id}')">×</button></span>`).join('')}
       </div>
       <div class="plate-add">
         <input type="text" placeholder="Agregar patente" id="plate-input-${v.id}">
@@ -705,16 +735,18 @@ async function agregarPatente(vecinoId){
 }
 
 async function borrarPatente(id){
-  try{ await sb.from('vehiculos').delete().eq('id', id); vehiculos = vehiculos.filter(v=>v.id!==id); render(); }
+  try{ const { error } = await sb.from('vehiculos').delete().eq('id', id); if(error) throw error; vehiculos = vehiculos.filter(v=>v.id!==id); render(); }
   catch(e){ alert('No se pudo borrar la patente: ' + e.message); }
 }
 
 async function borrarVecino(id){
   if(!confirm('Esto también borrará sus pagos y patentes registradas. ¿Continuar?')) return;
   try{
-    await sb.from('vecinos').delete().eq('id', id);
+    const { error } = await sb.from('vecinos').delete().eq('id', id);
+    if(error) throw error;
     vecinos = vecinos.filter(v=>v.id!==id);
     vehiculos = vehiculos.filter(v=>v.vecinoId!==id);
+    tarifas = tarifas.filter(t=>t.vecinoId!==id);
     pagos = pagos.filter(p=>p.vecinoId!==id);
     render();
   }catch(e){ alert('No se pudo borrar el vecino: ' + e.message); }
@@ -731,10 +763,15 @@ function desgloseVecinoMes(v, mesY){
   return { total, cuota, seg, notas };
 }
 
+// Estado para el Excel: basta con que tenga pagada la seguridad para quedar "Pagado",
+// aunque no haya pagado la cuota social (JJVV). Si el vecino no tiene seguridad
+// asignada, se evalúa con la cuota social.
 function estadoVecino(v, cuota, seg){
-  const pagadoCuota = v.cuotaSocial<=0 || cuota>=v.cuotaSocial;
-  const pagadoSeg = v.seguridad<=0 || seg>=v.seguridad;
-  if(pagadoCuota && pagadoSeg) return 'Pagado';
+  if(v.seguridad>0){
+    if(seg>=v.seguridad) return 'Pagado';
+  } else if(v.cuotaSocial<=0 || cuota>=v.cuotaSocial){
+    return 'Pagado';
+  }
   if(cuota>0 || seg>0) return 'Atrasado';
   return '';
 }
@@ -752,7 +789,7 @@ function buildExcelRows(){
   });
   vecinosOrdenados.forEach(v=>{
     const { cuota, seg, notas } = desgloseVecinoMes(v, currentDate);
-    const estado = estadoVecino(v, cuota, seg);
+    const estado = estadoVecino(cuotasDe(v, currentDate), cuota, seg);
     const patentes = patentesDe(v.id).map(p=>p.patente);
     if(patentes.length===0) patentes.push('');
     patentes.forEach((patente, i)=>{
@@ -818,6 +855,7 @@ document.getElementById('exportBtn').addEventListener('click', ()=>{
 
 document.getElementById('pagoVecino').addEventListener('change', updateConceptHint);
 document.getElementById('pagoConcepto').addEventListener('change', updateConceptHint);
+document.getElementById('pagoFecha').addEventListener('change', updateConceptHint);
 
 document.getElementById('pagoForm').addEventListener('submit', async (e)=>{
   e.preventDefault();
@@ -825,7 +863,7 @@ document.getElementById('pagoForm').addEventListener('submit', async (e)=>{
   if(!vid){ alert('Agrega un vecino primero.'); return; }
   const concepto = document.getElementById('pagoConcepto').value;
   const monto = Number(document.getElementById('pagoMonto').value);
-  if(concepto==='otro' && (!monto || monto<=0)){ alert('Ingresa un monto para "Otro".'); return; }
+  if(!monto || monto<=0){ alert(concepto==='otro' ? 'Ingresa un monto para "Otro".' : 'El monto es $0: revisa las cuotas configuradas para este vecino.'); return; }
   const payload = {
     vecino_id: vid,
     fecha: document.getElementById('pagoFecha').value,
@@ -860,7 +898,7 @@ document.getElementById('vecinoForm').addEventListener('submit', async (e)=>{
   }catch(err){ alert('No se pudo agregar el vecino: ' + err.message); }
 });
 
-document.getElementById('transFecha').value = new Date().toISOString().slice(0,10);
+document.getElementById('transFecha').value = hoyISO();
 document.getElementById('transferenciaForm').addEventListener('submit', async (e)=>{
   e.preventDefault();
   const payload = {
@@ -868,12 +906,13 @@ document.getElementById('transferenciaForm').addEventListener('submit', async (e
     monto: Number(document.getElementById('transMonto').value),
     fecha: document.getElementById('transFecha').value
   };
+  if(!payload.monto || payload.monto<=0){ alert('Ingresa un monto mayor a $0.'); return; }
   try{
     const { data, error } = await sb.from('transferencias').insert(payload).select().single();
     if(error) throw error;
     transferencias.push({ id:data.id, tipo:data.tipo, monto:Number(data.monto), fecha:data.fecha });
     document.getElementById('transMonto').value = '';
-    document.getElementById('transFecha').value = new Date().toISOString().slice(0,10);
+    document.getElementById('transFecha').value = hoyISO();
     render();
   }catch(err){ alert('No se pudo registrar la transferencia: ' + err.message); }
 });
@@ -881,11 +920,14 @@ document.getElementById('transferenciaForm').addEventListener('submit', async (e
 document.getElementById('configForm').addEventListener('submit', async (e)=>{
   e.preventDefault();
   const raw = document.getElementById('diasCorte').value;
-  let dias = raw.split(',').map(s=>parseInt(s.trim())).filter(n=>!isNaN(n) && n>=1 && n<=31);
+  const partes = raw.split(',').map(s=>s.trim()).filter(Boolean);
+  let dias = partes.map(s=>parseInt(s)).filter(n=>!isNaN(n) && n>=1 && n<=28);
+  if(dias.length !== partes.length){ alert('Los días de corte deben ser números entre 1 y 28.'); return; }
   dias = [...new Set(dias)].sort((a,b)=>a-b);
-  if(dias.length===0){ alert('Ingresa al menos un día válido (1-31).'); return; }
+  if(dias.length===0){ alert('Ingresa al menos un día válido (1-28).'); return; }
   try{
-    await sb.from('config').update({ dias_corte: dias }).eq('id', 1);
+    const { error } = await sb.from('config').update({ dias_corte: dias }).eq('id', 1);
+    if(error) throw error;
     config.diasCorte = dias;
     currentDate = mesYForDate(new Date());
     render();
@@ -905,6 +947,8 @@ document.querySelectorAll('nav.tabs button').forEach(btn=>{
     document.getElementById('panel-'+btn.dataset.tab).classList.add('active');
   });
 });
+
+sb.auth.onAuthStateChange((event)=>{ if(event==='SIGNED_OUT') showScreen('login'); });
 
 boot();
 </script>
